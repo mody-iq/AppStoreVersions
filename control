@@ -1,0 +1,9 @@
+Package: com.mody.appstoreversions
+Name: AppStoreVersions
+Version: 0.1.0
+Architecture: iphoneos-arm64e
+Description: Recon for old app versions in App Store
+Maintainer: mody
+Author: mody
+Section: Tweaks
+Depends: firmware (>= 16.0)
