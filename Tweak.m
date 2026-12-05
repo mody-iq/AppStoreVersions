@@ -12,60 +12,45 @@ static BOOL hasAny(NSString *text, NSArray<NSString *> *keys) {
     return NO;
 }
 
-static NSString *buildReport(void) {
-    NSArray<NSString *> *classKeys = @[@"Purchase", @"BuyParam", @"Download"];
-    NSArray<NSString *> *imageKeys = @[@"Store", @"ASD", @"AppStore"];
-    NSArray<NSString *> *methodKeys = @[@"buyParam", @"appExtVrs", @"externalVersion", @"extVrs"];
-
-    NSMutableArray<NSString *> *classHits = [NSMutableArray array];
-    NSMutableArray<NSString *> *methodHits = [NSMutableArray array];
-
-    unsigned int classCount = 0;
-    Class *classes = objc_copyClassList(&classCount);
-
-    for (unsigned int i = 0; i < classCount; i++) {
-        Class cls = classes[i];
-        const char *rawName = class_getName(cls);
-        if (!rawName) continue;
-        NSString *name = [NSString stringWithUTF8String:rawName];
-        if (!name) continue;
-
-        const char *rawImage = class_getImageName(cls);
-        NSString *image = rawImage ? [NSString stringWithUTF8String:rawImage] : @"";
-        NSString *imageShort = image.length > 0 ? image.lastPathComponent : @"?";
-
-        if (classHits.count < 300 && hasAny(name, classKeys) && hasAny(image, imageKeys)) {
-            [classHits addObject:[NSString stringWithFormat:@"%@  (%@)", name, imageShort]];
-        }
-
-        if (methodHits.count >= 200) continue;
-
-        for (int pass = 0; pass < 2; pass++) {
-            Class target = (pass == 0) ? cls : object_getClass(cls);
-            unsigned int methodCount = 0;
-            Method *methods = class_copyMethodList(target, &methodCount);
-            for (unsigned int m = 0; m < methodCount && methodHits.count < 200; m++) {
-                NSString *selName = NSStringFromSelector(method_getName(methods[m]));
-                if (hasAny(selName, methodKeys)) {
-                    [methodHits addObject:[NSString stringWithFormat:@"%@[%@ %@]  (%@)",
-                                           pass == 0 ? @"-" : @"+", name, selName, imageShort]];
-                }
-            }
-            if (methods) free(methods);
-        }
+static void dumpClass(NSString *className, NSArray<NSString *> *keys, NSMutableString *out) {
+    Class cls = objc_getClass(className.UTF8String);
+    if (!cls) {
+        [out appendFormat:@"\n[missing] %@\n", className];
+        return;
     }
-    if (classes) free(classes);
 
+    [out appendFormat:@"\n== %@ ==\n", className];
+    for (int pass = 0; pass < 2; pass++) {
+        Class target = (pass == 0) ? cls : object_getClass(cls);
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(target, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            Method method = methods[i];
+            NSString *selName = NSStringFromSelector(method_getName(method));
+            if (!hasAny(selName, keys)) continue;
+            const char *encoding = method_getTypeEncoding(method);
+            [out appendFormat:@"%@%@  %s\n", pass == 0 ? @"-" : @"+", selName, encoding ? encoding : "?"];
+        }
+        if (methods) free(methods);
+    }
+}
+
+static NSString *buildReport(void) {
     NSProcessInfo *info = [NSProcessInfo processInfo];
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"== ModyProbe ==\niOS: %@\nProcess: %@\nClasses scanned: %u\n\n",
-     info.operatingSystemVersionString, info.processName, classCount];
+    [out appendFormat:@"== ModyProbe v2 ==\niOS: %@\nProcess: %@\n",
+     info.operatingSystemVersionString, info.processName];
 
-    [out appendFormat:@"== Classes (%lu) ==\n", (unsigned long)classHits.count];
-    for (NSString *line in classHits) [out appendFormat:@"%@\n", line];
-
-    [out appendFormat:@"\n== Methods (%lu) ==\n", (unsigned long)methodHits.count];
-    for (NSString *line in methodHits) [out appendFormat:@"%@\n", line];
+    dumpClass(@"ASDPurchase",
+              @[@"buy", @"param", @"version", @"append", @"first", @"value"], out);
+    dumpClass(@"ASDPurchaseManager",
+              @[@"purchase", @"buy"], out);
+    dumpClass(@"ASCAppOfferStateCenter",
+              @[@"decorate", @"buy", @"param", @"perform", @"action"], out);
+    dumpClass(@"ASCAppOffer",
+              @[@"buy", @"param"], out);
+    dumpClass(@"SSPurchase",
+              @[@"buy", @"param", @"version"], out);
 
     return out;
 }
@@ -99,7 +84,7 @@ static void ModyProbeInit(void) {
         gProbeDone = YES;
 
         NSString *report = buildReport();
-        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ModyProbe.txt"];
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ModyProbe2.txt"];
         [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -107,8 +92,8 @@ static void ModyProbeInit(void) {
 
             UIViewController *top = topController();
             if (!top) return;
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"ModyProbe"
-                                                                           message:@"تم نسخ تقرير الاستكشاف. الصقه في المحادثة."
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"ModyProbe v2"
+                                                                           message:@"تم نسخ التقرير. الصقه في المحادثة."
                                                                     preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction actionWithTitle:@"حسناً" style:UIAlertActionStyleDefault handler:nil]];
             [top presentViewController:alert animated:YES completion:nil];
