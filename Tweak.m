@@ -1,21 +1,20 @@
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 
+static NSString *const kLock = @"ModyVersionsLock";
+static const void *kAttachedKey = &kAttachedKey;
+
 static IMP gOrigStart = NULL;
+static IMP gOrigProcessOne = NULL;
+static IMP gOrigProcessMany = NULL;
 static BOOL gInstalled = NO;
-static const void *kProbeKey = &kProbeKey;
+
+static CFTimeInterval gArmedAt = 0;
+static BOOL gPickActive = NO;
 
 #pragma mark - Helpers
-
-static BOOL hasAny(NSString *text, NSArray<NSString *> *keys) {
-    for (NSString *key in keys) {
-        if ([text rangeOfString:key options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            return YES;
-        }
-    }
-    return NO;
-}
 
 static id sendObject(id target, NSString *selectorName) {
     SEL sel = NSSelectorFromString(selectorName);
@@ -54,23 +53,6 @@ static void notify(NSString *message) {
     });
 }
 
-#pragma mark - Version override (from ModyVersions app)
-
-static NSArray<NSString *> *pendingOverride(void) {
-    NSString *text = [UIPasteboard generalPasteboard].string;
-    if (![text isKindOfClass:[NSString class]] || ![text hasPrefix:@"modyver:"]) return nil;
-
-    NSArray<NSString *> *parts = [[text substringFromIndex:8] componentsSeparatedByString:@":"];
-    if (parts.count != 2) return nil;
-
-    NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
-    for (NSString *part in parts) {
-        if (part.length < 5 || part.length > 14) return nil;
-        if ([part rangeOfCharacterFromSet:nonDigits].location != NSNotFound) return nil;
-    }
-    return parts;
-}
-
 static NSString *paramValue(NSString *params, NSString *key) {
     NSString *pattern = [NSString stringWithFormat:@"(?:^|&)%@=([^&]*)", key];
     NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:pattern options:0 error:nil];
@@ -89,98 +71,337 @@ static NSString *withVersion(NSString *params, NSString *versionId) {
     return [params stringByAppendingFormat:@"&%@", replacement];
 }
 
-static void hookStart(id self, SEL _cmd, id purchase, id handler) {
+static void applyVersion(id purchase, NSString *versionId) {
     @try {
-        NSArray<NSString *> *override = pendingOverride();
         SEL setter = NSSelectorFromString(@"setBuyParameters:");
-        id params = purchase ? sendObject(purchase, @"buyParameters") : nil;
-
-        if (override && [params isKindOfClass:[NSString class]] && [purchase respondsToSelector:setter]) {
-            NSString *adamId = paramValue(params, @"salableAdamId");
-            if ([adamId isEqualToString:override[0]]) {
-                NSString *oldId = paramValue(params, @"appExtVrsId") ?: @"(لا يوجد)";
-                NSString *updated = withVersion(params, override[1]);
-
-                void (*send)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
-                send(purchase, setter, updated);
-
-                [UIPasteboard generalPasteboard].string = @"";
-                notify([NSString stringWithFormat:@"تم تغيير معرّف الإصدار\nمن: %@\nإلى: %@", oldId, override[1]]);
-            }
-        }
+        id current = sendObject(purchase, @"buyParameters");
+        if (versionId.length == 0 || ![current isKindOfClass:[NSString class]] || ![purchase respondsToSelector:setter]) return;
+        void (*send)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+        send(purchase, setter, withVersion(current, versionId));
     } @catch (...) {}
+}
 
-    ((void (*)(id, SEL, id, id))gOrigStart)(self, _cmd, purchase, handler);
+static UIView *findOfferButton(UIView *view) {
+    for (int depth = 0; view && depth < 6; view = view.superview, depth++) {
+        if ([NSStringFromClass([view class]) isEqualToString:@"AppStore.OfferButton"]) return view;
+    }
+    return nil;
+}
+
+#pragma mark - Version picker
+
+@interface ModyVersionPicker : UITableViewController
+- (instancetype)initWithAdamId:(NSString *)adamId
+                        onPick:(void (^)(NSString *versionId))onPick
+                      onCancel:(void (^)(void))onCancel;
+@end
+
+@implementation ModyVersionPicker {
+    NSString *_adamId;
+    void (^_onPick)(NSString *);
+    void (^_onCancel)(void);
+    NSArray<NSDictionary *> *_versions;
+    BOOL _finished;
+    UIActivityIndicatorView *_spinner;
+    UILabel *_message;
+}
+
+- (instancetype)initWithAdamId:(NSString *)adamId
+                        onPick:(void (^)(NSString *versionId))onPick
+                      onCancel:(void (^)(void))onCancel {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _adamId = [adamId copy];
+        _onPick = [onPick copy];
+        _onCancel = [onCancel copy];
+        _versions = @[];
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"الإصدارات القديمة";
+    self.view.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
+    self.tableView.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
+
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"إلغاء"
+                                                                              style:UIBarButtonItemStylePlain
+                                                                             target:self
+                                                                             action:@selector(cancelTapped)];
+
+    _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    _spinner.hidesWhenStopped = YES;
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:_spinner];
+
+    _message = [[UILabel alloc] init];
+    _message.numberOfLines = 0;
+    _message.textAlignment = NSTextAlignmentCenter;
+    _message.textColor = [UIColor secondaryLabelColor];
+    self.tableView.backgroundView = _message;
+
+    [self loadVersions];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (_finished) return;
+    if (self.isBeingDismissed || self.navigationController.isBeingDismissed || self.isMovingFromParentViewController) {
+        _finished = YES;
+        if (_onCancel) _onCancel();
+    }
+}
+
+- (void)cancelTapped {
+    [self.navigationController dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)loadVersions {
+    NSString *urlString = [NSString stringWithFormat:@"https://api.timbrd.com/apple/app-version/index.php?id=%@", _adamId];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]];
+    request.timeoutInterval = 20;
+
+    [_spinner startAnimating];
+
+    __weak typeof(self) weakSelf = self;
+    [[[NSURLSession sharedSession] dataTaskWithRequest:request
+                                     completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)response statusCode] : 0;
+        NSMutableArray<NSDictionary *> *list = [NSMutableArray array];
+        NSString *failure = nil;
+
+        if (error || !data || status != 200) {
+            failure = error ? error.localizedDescription : [NSString stringWithFormat:@"HTTP %ld", (long)status];
+        } else {
+            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSArray *items = nil;
+            if ([json isKindOfClass:[NSArray class]]) {
+                items = json;
+            } else if ([json isKindOfClass:[NSDictionary class]]) {
+                id inner = json[@"data"];
+                if ([inner isKindOfClass:[NSArray class]]) items = inner;
+            }
+
+            for (id obj in items) {
+                if (![obj isKindOfClass:[NSDictionary class]]) continue;
+                id v = obj[@"bundle_version"] ?: obj[@"version"];
+                id e = obj[@"external_identifier"] ?: obj[@"external_id"];
+                if (!v || !e) continue;
+                id c = obj[@"created_at"];
+                NSString *date = [c isKindOfClass:[NSString class]] ? c : @"";
+                [list addObject:@{
+                    @"version": [NSString stringWithFormat:@"%@", v],
+                    @"evid": [NSString stringWithFormat:@"%@", e],
+                    @"date": date
+                }];
+            }
+
+            [list sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                long long x = [a[@"evid"] longLongValue];
+                long long y = [b[@"evid"] longLongValue];
+                if (x == y) return NSOrderedSame;
+                return x > y ? NSOrderedAscending : NSOrderedDescending;
+            }];
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf showVersions:list failure:failure];
+        });
+    }] resume];
+}
+
+- (void)showVersions:(NSArray<NSDictionary *> *)list failure:(NSString *)failure {
+    [_spinner stopAnimating];
+    _versions = list;
+    [self.tableView reloadData];
+
+    if (failure) {
+        _message.text = [NSString stringWithFormat:@"تعذر جلب قائمة الإصدارات\n%@", failure];
+    } else if (list.count == 0) {
+        _message.text = @"لم أجد إصدارات سابقة لهذا التطبيق";
+    } else {
+        _message.text = @"";
+    }
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return _versions.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"versionCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"versionCell"];
+    }
+
+    NSDictionary *item = _versions[indexPath.row];
+    cell.textLabel.text = [NSString stringWithFormat:@"الإصدار %@", item[@"version"]];
+
+    NSString *date = item[@"date"];
+    if (date.length > 10) date = [date substringToIndex:10];
+    cell.detailTextLabel.text = date.length > 0
+        ? [NSString stringWithFormat:@"المعرّف: %@  •  %@", item[@"evid"], date]
+        : [NSString stringWithFormat:@"المعرّف: %@", item[@"evid"]];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *item = _versions[indexPath.row];
+    NSString *versionId = item[@"evid"];
+    void (^pick)(NSString *) = _onPick;
+
+    _finished = YES;
+    [self.navigationController dismissViewControllerAnimated:YES completion:^{
+        if (pick) pick(versionId);
+    }];
+}
+
+@end
+
+static void showPicker(NSString *adamId, void (^onPick)(NSString *), void (^onCancel)(void)) {
+    UIViewController *top = topController();
+    if (!top) {
+        onCancel();
+        return;
+    }
+    ModyVersionPicker *picker = [[ModyVersionPicker alloc] initWithAdamId:adamId onPick:onPick onCancel:onCancel];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
+    [top presentViewController:nav animated:YES completion:nil];
+}
+
+#pragma mark - Purchase interception
+
+static BOOL isArmed(void) {
+    @synchronized (kLock) {
+        return !gPickActive && gArmedAt > 0 && (CACurrentMediaTime() - gArmedAt) <= 6.0;
+    }
+}
+
+static BOOL consumeArm(void) {
+    @synchronized (kLock) {
+        if (gPickActive || gArmedAt <= 0) return NO;
+        if ((CACurrentMediaTime() - gArmedAt) > 6.0) {
+            gArmedAt = 0;
+            return NO;
+        }
+        gArmedAt = 0;
+        gPickActive = YES;
+        return YES;
+    }
+}
+
+static void finishPick(void) {
+    @synchronized (kLock) {
+        gPickActive = NO;
+    }
+}
+
+static BOOL tryIntercept(id selfObj, SEL cmd, id arg, id handler, IMP orig) {
+    if (!isArmed() || !orig) return NO;
+
+    id purchase = [arg isKindOfClass:[NSArray class]] ? [(NSArray *)arg firstObject] : arg;
+    id params = sendObject(purchase, @"buyParameters");
+    if (![params isKindOfClass:[NSString class]]) return NO;
+
+    NSString *adamId = paramValue(params, @"salableAdamId");
+    if (adamId.length == 0) return NO;
+    if (!consumeArm()) return NO;
+
+    id handlerCopy = [handler copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        showPicker(adamId, ^(NSString *versionId) {
+            applyVersion(purchase, versionId);
+            ((void (*)(id, SEL, id, id))orig)(selfObj, cmd, arg, handlerCopy);
+            finishPick();
+        }, ^{
+            finishPick();
+        });
+    });
+    return YES;
+}
+
+static void hookStart(id self, SEL _cmd, id arg, id handler) {
+    @try {
+        if (tryIntercept(self, _cmd, arg, handler, gOrigStart)) return;
+    } @catch (...) {}
+    ((void (*)(id, SEL, id, id))gOrigStart)(self, _cmd, arg, handler);
+}
+
+static void hookProcessOne(id self, SEL _cmd, id arg, id handler) {
+    @try {
+        if (tryIntercept(self, _cmd, arg, handler, gOrigProcessOne)) return;
+    } @catch (...) {}
+    ((void (*)(id, SEL, id, id))gOrigProcessOne)(self, _cmd, arg, handler);
+}
+
+static void hookProcessMany(id self, SEL _cmd, id arg, id handler) {
+    @try {
+        if (tryIntercept(self, _cmd, arg, handler, gOrigProcessMany)) return;
+    } @catch (...) {}
+    ((void (*)(id, SEL, id, id))gOrigProcessMany)(self, _cmd, arg, handler);
+}
+
+static BOOL hookMethod(const char *className, NSString *selectorName, IMP replacement, IMP *original) {
+    if (*original) return YES;
+    Class cls = objc_getClass(className);
+    if (!cls) return NO;
+    Method method = class_getInstanceMethod(cls, NSSelectorFromString(selectorName));
+    if (!method) return NO;
+    *original = method_setImplementation(method, replacement);
+    return *original != NULL;
 }
 
 static void installHook(int attempt) {
     if (gInstalled) return;
 
-    Class cls = objc_getClass("ASDPurchaseManager");
-    Method method = cls ? class_getInstanceMethod(cls, NSSelectorFromString(@"startPurchase:withResultHandler:")) : NULL;
-    if (method) {
-        gOrigStart = method_setImplementation(method, (IMP)hookStart);
-        gInstalled = (gOrigStart != NULL);
+    BOOL started = hookMethod("ASDPurchaseManager", @"startPurchase:withResultHandler:", (IMP)hookStart, &gOrigStart);
+    hookMethod("ASDPurchaseManager", @"processPurchase:withResponseHandler:", (IMP)hookProcessOne, &gOrigProcessOne);
+    hookMethod("ASDPurchaseManager", @"processPurchases:withResponseHandler:", (IMP)hookProcessMany, &gOrigProcessMany);
+
+    if (started) {
+        gInstalled = YES;
+        return;
     }
 
-    if (!gInstalled && attempt < 6) {
+    if (attempt < 6) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             installHook(attempt + 1);
         });
     }
 }
 
-#pragma mark - Long press probe (recon only)
+#pragma mark - Long press on the offer button
 
-static void dumpIvars(Class cls, NSMutableString *out) {
-    unsigned int count = 0;
-    Ivar *ivars = class_copyIvarList(cls, &count);
-    for (unsigned int i = 0; i < count && i < 30; i++) {
-        const char *name = ivar_getName(ivars[i]);
-        const char *type = ivar_getTypeEncoding(ivars[i]);
-        [out appendFormat:@"      ivar %s  %s\n", name ? name : "?", type ? type : "?"];
-    }
-    if (ivars) free(ivars);
-}
-
-static void dumpMethods(Class cls, NSArray<NSString *> *keys, NSMutableString *out) {
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(cls, &count);
-    NSUInteger printed = 0;
-    for (unsigned int i = 0; i < count && printed < 40; i++) {
-        NSString *name = NSStringFromSelector(method_getName(methods[i]));
-        if (!hasAny(name, keys)) continue;
-        const char *encoding = method_getTypeEncoding(methods[i]);
-        [out appendFormat:@"      method %@  %s\n", name, encoding ? encoding : "?"];
-        printed++;
-    }
-    if (methods) free(methods);
-}
-
-@interface ModyProbe : NSObject <UIGestureRecognizerDelegate>
+@interface ModyLongPress : NSObject <UIGestureRecognizerDelegate>
 + (instancetype)shared;
 - (void)attachToWindow:(UIWindow *)window;
 @end
 
-@implementation ModyProbe
+@implementation ModyLongPress
 
 + (instancetype)shared {
-    static ModyProbe *instance;
+    static ModyLongPress *instance;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ instance = [[ModyProbe alloc] init]; });
+    dispatch_once(&once, ^{ instance = [[ModyLongPress alloc] init]; });
     return instance;
 }
 
 - (void)attachToWindow:(UIWindow *)window {
-    if (!window || objc_getAssociatedObject(window, kProbeKey)) return;
+    if (!window || objc_getAssociatedObject(window, kAttachedKey)) return;
 
     UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                                                         action:@selector(handleLongPress:)];
-    press.minimumPressDuration = 0.8;
+    press.minimumPressDuration = 0.6;
     press.cancelsTouchesInView = YES;
     press.delegate = self;
     [window addGestureRecognizer:press];
-    objc_setAssociatedObject(window, kProbeKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(window, kAttachedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    return findOfferButton(touch.view) != nil;
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
@@ -192,60 +413,32 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (gesture.state != UIGestureRecognizerStateBegan) return;
 
     UIWindow *window = (UIWindow *)gesture.view;
-    CGPoint point = [gesture locationInView:window];
-    UIView *hit = [window hitTest:point withEvent:nil];
-    if (!hit) return;
+    UIView *hit = [window hitTest:[gesture locationInView:window] withEvent:nil];
+    UIView *button = findOfferButton(hit);
+    if (![button isKindOfClass:[UIControl class]]) return;
 
-    NSArray<NSString *> *methodKeys = @[@"offer", @"action", @"press", @"tap", @"click", @"adam", @"state"];
-    NSMutableString *out = [NSMutableString stringWithString:@"== ModyProbe v4 (long press) ==\n"];
+    CFTimeInterval stamp = 0;
+    @synchronized (kLock) {
+        if (gPickActive) return;
+        stamp = CACurrentMediaTime();
+        gArmedAt = stamp;
+    }
 
-    int depth = 0;
-    for (UIView *view = hit; view && depth < 10; view = view.superview, depth++) {
-        Class cls = [view class];
-        NSString *className = NSStringFromClass(cls);
-        [out appendFormat:@"\n[%d] %@  frame=%@\n", depth, className, NSStringFromCGRect(view.frame)];
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    [(UIControl *)button sendActionsForControlEvents:UIControlEventTouchUpInside];
 
-        NSMutableArray<NSString *> *chain = [NSMutableArray array];
-        for (Class c = class_getSuperclass(cls); c && chain.count < 6; c = class_getSuperclass(c)) {
-            [chain addObject:NSStringFromClass(c)];
-        }
-        [out appendFormat:@"    super: %@\n", [chain componentsJoinedByString:@" > "]];
-
-        if ([view isKindOfClass:[UIControl class]]) {
-            UIControl *control = (UIControl *)view;
-            [out appendFormat:@"    control events: %lu\n", (unsigned long)control.allControlEvents];
-            for (id target in control.allTargets) {
-                id realTarget = [target isKindOfClass:[NSNull class]] ? nil : target;
-                NSArray<NSString *> *actions = [control actionsForTarget:realTarget forControlEvent:UIControlEventTouchUpInside];
-                [out appendFormat:@"    target: %@  actions: %@\n",
-                 realTarget ? NSStringFromClass([realTarget class]) : @"(nil)",
-                 actions ? [actions componentsJoinedByString:@","] : @"-"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 7 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        BOOL missed = NO;
+        @synchronized (kLock) {
+            if (gArmedAt == stamp) {
+                gArmedAt = 0;
+                missed = YES;
             }
         }
-
-        for (UIGestureRecognizer *recognizer in view.gestureRecognizers) {
-            [out appendFormat:@"    gesture: %@\n", NSStringFromClass([recognizer class])];
+        if (missed) {
+            notify(@"لم أستطع التقاط عملية التنزيل. قد يكون التطبيق مثبّتاً (زر فتح)، أو أن التنزيل يمر عبر مسار آخر.");
         }
-
-        if (hasAny(className, @[@"AppStore", @"ASC", @"Offer", @"Lockup"])) {
-            dumpIvars(cls, out);
-            dumpMethods(cls, methodKeys, out);
-        }
-    }
-
-    [out appendString:@"\n== Responder chain (view controllers) ==\n"];
-    UIResponder *responder = hit;
-    int steps = 0;
-    while (responder && steps < 14) {
-        if ([responder isKindOfClass:[UIViewController class]]) {
-            [out appendFormat:@"%@\n", NSStringFromClass([responder class])];
-        }
-        responder = responder.nextResponder;
-        steps++;
-    }
-
-    [UIPasteboard generalPasteboard].string = out;
-    notify(@"تم نسخ تقرير الضغطة المطوّلة. الصقه في المحادثة.");
+    });
 }
 
 @end
@@ -254,7 +447,7 @@ static void attachToAllWindows(void) {
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-            [[ModyProbe shared] attachToWindow:window];
+            [[ModyLongPress shared] attachToWindow:window];
         }
     }
 }
@@ -275,7 +468,7 @@ static void ModyVersionsInit(void) {
                                                       usingBlock:^(NSNotification *note) {
             UIWindow *window = note.object;
             if ([window isKindOfClass:[UIWindow class]]) {
-                [[ModyProbe shared] attachToWindow:window];
+                [[ModyLongPress shared] attachToWindow:window];
             }
         }];
     });
